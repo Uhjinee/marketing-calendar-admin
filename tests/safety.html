@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Admin publishing safety regression</title>
+<h1>Admin publishing safety regression</h1>
+<p>Serve the repository over HTTP and open this page. Embedded Admin instances use in-memory settings/drafts and intercept every GitHub request. No real data is written.</p>
+<p>For normal imports, load the destination first, then import. For a new file, import and use “GitHub에서 불러오기” to explicitly confirm the missing destination. Stale or legacy drafts require comparison with a fresh load; they never inherit its newer SHA. “편집본 내보내기” exports the current draft or the previous reload backup without credentials.</p>
+<pre id="results">Running...</pre>
+<div id="frames"></div>
+<script>
+(async()=>{
+  const checks=[];
+  const results=document.getElementById("results");
+  const check=(ok,message)=>{if(!ok) throw new Error(message);checks.push(message);};
+  async function waitFor(predicate){
+    for(let i=0;i<150;i++){if(predicate()) return;await new Promise(resolve=>setTimeout(resolve,20));}
+    throw new Error("Fixture timeout");
+  }
+  function bootstrap(config){
+    const now=new Date();
+    const day=`${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,"0")}-10`;
+    const fixture={
+      events:[{id:"fixture-event",title:"Original event",solution:"All CSAs",startDate:day,endDate:""}],
+      highlights:[],onDemand:[],quickLinks:[],
+    };
+    for(const section of ["highlights","onDemand","quickLinks"]){
+      fixture[section]=[
+        {title:"Late",displayOrder:5},{title:"Missing"},{title:"String",displayOrder:"2"},
+        {title:"Tie",displayOrder:2},{title:"Invalid",displayOrder:"invalid"},{title:"Null",displayOrder:null},
+      ];
+    }
+    const target={owner:config.settings?.owner||"Uhjinee",repo:"marketing-calendar-public",path:"marketing-events.json",branch:"fixture-main"};
+    const storage=new Map();
+    if(config.settings) storage.set("mcal_admin_settings",JSON.stringify(config.settings));
+    if(config.draft){
+      const draft=structuredClone(fixture);
+      draft.events[0].title="Draft local";
+      draft.savedAt="2026-01-01T00:00:00Z";
+      if(config.draft!=="legacy") draft.base={
+        ...target,sha:"base-a",
+        ...(config.draft==="wrong-target" ? {repo:"another-repo"} : {}),
+        ...(config.draft==="wrong-branch" ? {branch:"other-branch"} : {}),
+      };
+      storage.set("mcal_admin_draft",JSON.stringify(draft));
+    }
+    Object.defineProperty(window,"localStorage",{value:{
+      getItem:key=>storage.get(key)||null,setItem:(key,value)=>storage.set(key,String(value)),removeItem:key=>storage.delete(key),
+    }});
+    const h=window.safetyFixture={
+      fixture,storage,puts:[],reads:[],confirms:[],answers:[],exists:config.exists!==false,
+      sha:config.sha||"base-a",branch:"fixture-main",holdRead:!!config.holdRead,
+      failRead:config.failRead||0,invalid:!!config.invalid,commits:new Map(),
+    };
+    window.confirm=message=>{h.confirms.push(message);return h.answers.length ? h.answers.shift() : true;};
+    window.fetch=async(input,options={})=>{
+      const url=new URL(input);
+      if(url.origin!=="https://api.github.com") throw new Error("Non-fixture request blocked");
+      const method=options.method||"GET";
+      if(method==="PUT"){
+        const body=JSON.parse(options.body);
+        h.puts.push({url:url.pathname,body});
+        if(h.pausePut) await new Promise(resolve=>h.releasePut=()=>{h.pausePut=false;resolve();});
+        if(h.forcePut) return new Response("Fixture rejected",{status:h.forcePut});
+        if((h.exists && body.sha!==h.sha) || (!h.exists && body.sha)) return new Response("Fixture conflict",{status:h.exists ? 409 : 422});
+        const commit="fixture-commit-"+h.puts.length;
+        h.sha="saved-"+h.puts.length;h.exists=true;
+        h.commits.set(commit,body.content);
+        h.saved=JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(body.content),c=>c.charCodeAt(0))));
+        return Response.json({content:{sha:h.sha},commit:{sha:commit}});
+      }
+      if(method!=="GET") throw new Error("Unexpected fixture write blocked");
+      h.reads.push(url.pathname+url.search);
+      if(!url.pathname.includes("/contents/")) return Response.json({default_branch:h.branch,permissions:{push:true}});
+      if(h.holdRead) await new Promise(resolve=>h.releaseRead=()=>{h.holdRead=false;resolve();});
+      const content=h.commits.get(url.searchParams.get("ref"));
+      if(content){
+        if(h.holdVerify) await new Promise(resolve=>h.releaseVerify=()=>{h.holdVerify=false;resolve();});
+        return Response.json({sha:h.sha,content});
+      }
+      if(h.failRead) return new Response("Fixture read failed",{status:h.failRead});
+      if(!h.exists) return new Response("Fixture missing file",{status:404});
+      if(config.nullResponse) return Response.json(null);
+      return Response.json({sha:config.omitSha ? undefined : h.sha,content:btoa(unescape(encodeURIComponent(JSON.stringify(h.invalid ? {} : h.saved||fixture))))});
+    };
+    document.addEventListener("DOMContentLoaded",()=>h.domReady=true);
+  }
+  try{
+    const base=new URL("../",location.href);
+    const source=await (await fetch(new URL("index.html",base))).text();
+    let active;
+    async function create(config={},settle=true){
+      if(active){active.app.markClean();active.frame.remove();}
+      const frame=document.createElement("iframe");
+      frame.title="Isolated safety fixture";frame.style="width:1280px;height:720px";
+      document.getElementById("frames").appendChild(frame);
+      frame.srcdoc=source.replace("<head>",`<head><base href="${base.href}"><script>(${bootstrap.toString()})(${JSON.stringify(config)});<\/script>`);
+      await waitFor(()=>frame.contentWindow.safetyFixture?.domReady && frame.contentWindow.publishToGitHub);
+      const app=frame.contentWindow,doc=frame.contentDocument,h=app.safetyFixture;
+      const $=id=>doc.getElementById(id);
+      active={frame,app,doc,h,$};
+      if(settle) await waitFor(()=>$("calendarGrid").children.length>0);
+      $("inputPAT").value="ghp_fixture_not_a_secret";
+      return active;
+    }
+    const edit=(s,title)=>{
+      s.app.openEditEvent(s.h.fixture.events[0]);s.$("formTitle").value=title;s.$("eventForm").requestSubmit();
+    };
+    const importJson=async(s,json)=>{
+      const previous=s.$("toast").textContent;
+      s.app.handleFileImport(new s.app.File([JSON.stringify(json)],"fixture.json",{type:"application/json"}));
+      await waitFor(()=>s.$("toast").textContent!==previous);
+    };
+    const setTarget=(s,id,value)=>{s.$(id).value=value;s.$(id).dispatchEvent(new s.app.Event("input"));};
+    const draft=s=>JSON.parse(s.h.storage.get("mcal_admin_draft"));
+    let s=await create({holdRead:true},false);
+    await waitFor(()=>s.h.releaseRead);
+    check(s.$("btnPublish").disabled && s.$("publishConfirm").disabled,"Initial pending load disables both publish controls");
+    await s.app.publishToGitHub();
+    check(s.h.puts.length===0,"Direct publishing cannot bypass a pending load");
+    s.h.releaseRead();
+    await waitFor(()=>!s.$("btnPublish").disabled);
+    check(s.$("inputOwner").value==="Uhjinee","Default owner is Uhjinee");
+
+    s=await create({failRead:500});
+    check(s.$("btnPublish").disabled,"Initial read failure keeps publishing disabled");
+    await s.app.publishToGitHub();s.app.openPublishDialog();
+    check(s.h.puts.length===0 && s.$("publishModal").classList.contains("hidden"),"Direct function and dialog both reject an uninitialized dataset");
+    await importJson(s,{});
+    check(s.$("btnPublish").disabled && !s.h.storage.has("mcal_admin_draft"),"Invalid import cannot initialize or erase data");
+    await importJson(s,s.h.fixture);
+    check(s.$("btnPublish").disabled && draft(s).events.length===1,"Valid import without a confirmed destination is kept locally, not publishable");
+    s=await create({invalid:true});
+    check(s.$("btnPublish").disabled,"Invalid remote JSON never establishes an empty publish baseline");
+    for(const config of [{nullResponse:true},{omitSha:true}]){
+      s=await create(config);
+      check(s.$("btnPublish").disabled && s.h.confirms.length===0,"Malformed remote metadata is not treated as a confirmed missing file");
+    }
+    s=await create({settings:{owner:"explicit-owner",repo:"marketing-calendar-public",path:"marketing-events.json"}});
+    check(s.$("inputOwner").value==="explicit-owner" && s.h.reads[0].includes("/explicit-owner/"),"Explicitly saved owner is preserved");
+    setTarget(s,"inputOwner","");
+    check(s.$("btnPublish").disabled,"Fallback owner change is target-checked");
+
+    s=await create();
+    const before=JSON.stringify(s.app.calendarData());
+    await importJson(s,{events:[{startDate:"2026-02-31",solution:"Security"}]});
+    check(JSON.stringify(s.app.calendarData())===before && !s.$("btnPublish").disabled,"Malformed import leaves a successfully loaded dataset and baseline intact");
+    edit(s,"Local edit");
+    s.h.sha="remote-b";
+    await s.app.testConnection();
+    await s.app.publishToGitHub();
+    check(s.h.puts.length===1 && s.h.puts[0].body.sha==="base-a","Connection metadata cannot replace the original editing SHA");
+    check(s.$("btnPublish").disabled && draft(s).events[0].title==="Local edit" && draft(s).base.sha==="base-a","Conflict blocks further publishing and preserves local edits with their original base");
+    check(s.$("settingsStatus").textContent.includes("비교") && s.$("settingsStatus").textContent.includes("자동 덮어쓰기"),"Conflict explicitly requests comparison instead of automatic overwrite");
+    s.app.URL.createObjectURL=blob=>{s.h.exported=blob;return "blob:fixture";};
+    s.app.URL.revokeObjectURL=()=>{};
+    s.app.HTMLAnchorElement.prototype.click=function(){s.h.downloadName=this.download;};
+    s.$("btnExportDraft").click();
+    const exported=JSON.parse(await s.h.exported.text());
+    check(exported.events[0].title==="Local edit" && exported.base.sha==="base-a" && !JSON.stringify(exported).includes("ghp_"),"Export preserves the draft and its baseline without credentials");
+    await s.app.publishToGitHub();
+    check(s.h.puts.length===1,"Conflicted publication is never automatically retried");
+    await s.app.loadFromGitHub();
+    check(!s.$("btnPublish").disabled && JSON.parse(s.h.storage.get("mcal_admin_draft_discarded")).events[0].title==="Local edit","Explicit reload backs up the old draft before establishing a fresh baseline");
+    s.$("btnExportDraft").click();
+    check(JSON.parse(await s.h.exported.text()).events[0].title==="Local edit","The previous backup remains accessible from the export control after reload");
+    await importJson(s,exported);
+    check(s.$("btnPublish").disabled && draft(s).base.sha==="base-a","Reimporting an exported stale draft cannot inherit the newly loaded SHA");
+    s=await create();edit(s,"Rejected edit");s.h.forcePut=422;
+    await s.app.publishToGitHub();
+    check(s.h.puts.length===1 && draft(s).events[0].title==="Rejected edit" && s.$("btnPublish").disabled,"422 rejects once without rebasing or losing the draft");
+
+    for(const [id,value] of [["inputOwner","different-owner"],["inputRepo","different-repo"],["inputPath","different.json"]]){
+      s=await create();setTarget(s,id,value);await s.app.testConnection();await s.app.publishToGitHub();
+      check(s.$("btnPublish").disabled && s.h.puts.length===0,"Changed target remains blocked after connection test: "+id);
+    }
+    s=await create();s.h.branch="new-default";await s.app.publishToGitHub();
+    check(s.h.puts.length===0 && s.$("btnPublish").disabled,"Changed default branch requires a new load before any write");
+    for(const mode of ["stale","legacy","wrong-target","wrong-branch","matching"]){
+      s=await create({draft:mode,sha:mode==="stale" ? "remote-b" : "base-a"});
+      check(s.app.calendarData().events[0].title==="Draft local","Draft content is recoverable: "+mode);
+      check(s.$("btnPublish").disabled===(mode!=="matching"),"Only a draft matching the verified target, branch and SHA can publish: "+mode);
+    }
+    s=await create({draft:"matching",failRead:500});
+    check(s.$("btnPublish").disabled && s.app.calendarData().events[0].title==="Draft local","A saved draft cannot bypass an initial load failure");
+
+    s=await create({exists:false});
+    await importJson(s,s.h.fixture);
+    s.h.answers=[true,false];await s.app.loadFromGitHub();
+    check(s.$("btnPublish").disabled && s.h.puts.length===0,"Cancelling explicit new-file confirmation performs no write and stays blocked");
+    s.h.answers=[true,true];await s.app.loadFromGitHub();
+    check(!s.$("btnPublish").disabled && draft(s).base.sha===null,"Confirmed missing destination enables the imported dataset without an invented SHA");
+    s.h.exists=true;s.h.sha="competitor";await s.app.publishToGitHub();
+    check(s.h.puts.length===1 && !("sha" in s.h.puts[0].body) && s.$("btnPublish").disabled,"Concurrent file creation is rejected without overwriting the new file");
+    s=await create({exists:false});await importJson(s,s.h.fixture);await s.app.loadFromGitHub();await s.app.publishToGitHub();
+    check(s.h.puts.length===1 && !("sha" in s.h.puts[0].body) && s.h.saved.events.length===1,"Explicit new-file import remains supported");
+
+    s=await create();s.app.deleteEvent("fixture-event");
+    s.h.answers=[false];await s.app.publishToGitHub();
+    check(s.h.puts.length===0 && draft(s).events.length===0 && s.h.confirms.at(-1).includes("모든 이벤트"),"Cancelling all-event deletion confirmation makes no remote write");
+    s.h.answers=[true];await s.app.publishToGitHub();
+    check(s.h.puts.length===1 && s.h.saved.events.length===0,"Intentional deletion of every event requires and accepts a separate confirmation");
+
+    s=await create();edit(s,"Snapshot edit");s.h.pausePut=true;
+    const pending=s.app.publishToGitHub();
+    await waitFor(()=>s.h.releasePut);
+    await s.app.publishToGitHub();
+    await s.app.loadFromGitHub();
+    check(s.h.puts.length===1,"Duplicate publication and reload are blocked while a write is pending");
+    const pendingData=JSON.stringify(s.app.calendarData());
+    s.app.handleFileImport(new s.app.File([JSON.stringify({events:[]})],"fixture.json"));
+    check(JSON.stringify(s.app.calendarData())===pendingData && s.$("toast").textContent.includes("끝난 후"),"An import cannot replace the dataset or baseline underneath an in-flight publish");
+    edit(s,"Later edit");setTarget(s,"inputOwner","changed-during-publish");
+    s.h.releasePut();await pending;
+    check(s.h.saved.events[0].title==="Snapshot edit" && draft(s).events[0].title==="Later edit","Edits made during publishing survive separately from the sent snapshot");
+    check(draft(s).base.sha==="saved-1" && draft(s).base.owner==="Uhjinee" && s.h.puts[0].url.includes("/Uhjinee/"),"In-flight setting changes cannot reroute the write or its new draft baseline");
+    check(s.$("btnPublish").textContent.includes("변경사항 있음") && s.$("btnPublish").disabled,"Additional edits remain dirty and changed destinations stay blocked");
+    setTarget(s,"inputOwner","Uhjinee");await s.app.publishToGitHub();
+    check(s.h.puts[1].body.sha==="saved-1" && s.h.saved.events[0].title==="Later edit" && !s.h.storage.has("mcal_admin_draft"),"A subsequent publish uses the successful snapshot SHA and clears only the published draft");
+    s=await create();edit(s,"Before verification");s.h.holdVerify=true;
+    const pendingVerification=s.app.publishToGitHub();
+    await waitFor(()=>s.h.releaseVerify);edit(s,"During verification");s.h.releaseVerify();await pendingVerification;
+    check(draft(s).events[0].title==="During verification" && draft(s).base.sha==="saved-1","Edits made during post-write verification also remain unpublished and recoverable");
+
+    s=await create();s.h.holdRead=true;
+    const pendingLoad=s.app.loadFromGitHub();
+    await waitFor(()=>s.h.releaseRead);edit(s,"Edit during load");s.h.releaseRead();await pendingLoad;
+    check(s.app.calendarData().events[0].title==="Edit during load" && s.$("btnPublish").disabled,"A late load cannot overwrite edits made while it was pending");
+    for(const [section,container,selector] of [
+      ["highlights","sidebarHighlights",".highlight-card"],
+      ["onDemand","sidebarOnDemand",".ondemand-item"],
+      ["quickLinks","sidebarQuickLinks",".quicklink-item"],
+    ]){
+      s=await create();
+      const order=()=>[...s.$(container).querySelectorAll(selector)].map(el=>el.querySelector(".highlight-title,.ondemand-title,.quicklink-title").textContent).join(",");
+      const original=JSON.stringify(s.app.calendarData()[section]);
+      check(order()==="Null,String,Tie,Late,Missing,Invalid","Viewer-compatible stable numeric, missing and tied displayOrder: "+section);
+      check(JSON.stringify(s.app.calendarData()[section])===original,"Rendering never reorders the source array: "+section);
+      s.$(container).querySelector(selector).click();
+      s.$("sFormTitle").value="Edited null";s.$("sFormOrder").value="6";s.$("sidebarForm").requestSubmit();
+      check(draft(s)[section][5].title==="Edited null" && order()==="String,Tie,Late,Edited null,Missing,Invalid","Sorted edit targets the original item and immediately updates order: "+section);
+      s.$(container).querySelector(selector+" button[data-del]").click();
+      check(!draft(s)[section].some(item=>item.title==="String") && draft(s)[section].some(item=>item.title==="Tie"),"Sorted deletion removes only the intended original item: "+section);
+    }
+    active.app.markClean();
+    results.textContent=`PASS: ${checks.length} checks\n`+checks.join("\n");
+    document.documentElement.dataset.result="pass";
+  } catch(error){
+    results.textContent=`FAIL after ${checks.length} checks: ${error.stack}`;
+    document.documentElement.dataset.result="fail";throw error;
+  }
+})();
+</script>
+</html>

@@ -28,7 +28,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--foreground);line-h
   width:100%;padding:6px 10px;background:var(--card);border:1px solid var(--border);
   border-radius:var(--radius);color:var(--foreground);font:14px var(--font);
 }
-.settings-actions{margin-top:10px;display:flex;align-items:center;gap:8px}
+.settings-actions{margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .settings-status{font-size:12px;color:var(--muted)}
 
 /* ── Header ── */
@@ -59,6 +59,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--foreground);line-h
 .btn-danger{background:transparent;border-color:var(--danger);color:var(--danger)}
 .btn-danger:hover{background:var(--danger);color:#fff}
 .btn-sm{padding:4px 10px;font-size:12px}
+.btn:disabled{opacity:.55;cursor:not-allowed}
 
 /* ── Tabs ── */
 .view-tabs{display:flex;gap:4px;border-bottom:1px solid var(--border);margin-bottom:16px}
@@ -264,6 +265,7 @@ body{font-family:var(--font);background:var(--bg);color:var(--foreground);line-h
   font-size:13px;line-height:1.8;
 }
 .publish-note{display:inline-block;margin-top:8px;color:var(--muted);font-size:12px}
+#publishStatus{display:block;margin:0 0 12px}
 .commit-msg-label span{display:block;font-size:12px;color:var(--muted);margin-bottom:3px}
 .commit-msg-label input{
   width:100%;padding:8px 12px;background:var(--card);border:1px solid var(--border);

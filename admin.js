@@ -20,8 +20,14 @@ const SOLUTION_HEX = {
 };
 
 // ── State ──
-let settings = { pat:"", owner:"janeeyye", repo:"marketing-calendar-public", path:"marketing-events.json" };
-let fileSha = null;          // GitHub blob SHA (needed for updates)
+const DEFAULT_SETTINGS = { pat:"", owner:"Uhjinee", repo:"marketing-calendar-public", path:"marketing-events.json" };
+let settings = { ...DEFAULT_SETTINGS };
+let editBase = null;
+let baseVerified = false;
+let loading = false;
+let publishing = false;
+let dataRevision = 0;
+let loadSequence = 0;
 let allEvents = [];
 let highlights = [];
 let onDemand = [];
@@ -35,7 +41,7 @@ let dirty = false;           // unsaved changes
 const $ = id => document.getElementById(id);
 
 function loadSettings(){
-  try { const s=JSON.parse(localStorage.getItem("mcal_admin_settings")); if(s) settings=s; } catch(e){}
+  try { const s=JSON.parse(localStorage.getItem("mcal_admin_settings")); if(s) settings={...DEFAULT_SETTINGS,...s}; } catch(e){}
   settings.pat = sanitizePat(settings.pat).pat; // 이전에 잘못 저장된 값 정리
   $("inputPAT").value = settings.pat||"";
   $("inputOwner").value = settings.owner||"";
@@ -54,10 +60,54 @@ function readSettingsFromInputs(){
   const { pat } = sanitizePat($("inputPAT").value);
   if($("inputPAT").value !== pat) $("inputPAT").value = pat; // 정리된 값 되돌려주기
   settings.pat = pat;
-  settings.owner = $("inputOwner").value.trim() || "janeeyye";
-  settings.repo = $("inputRepo").value.trim() || "marketing-calendar-public";
-  settings.path = $("inputPath").value.trim() || "marketing-events.json";
+  Object.assign(settings, targetFromInputs());
+  updatePublishState();
   return settings;
+}
+
+function targetFromInputs(){
+  return Object.fromEntries(["owner","repo","path"].map(key=>[
+    key, $("input"+key[0].toUpperCase()+key.slice(1)).value.trim() || DEFAULT_SETTINGS[key],
+  ]));
+}
+
+function sameTarget(a,b){
+  return !!a && !!b && ["owner","repo","path"].every(key=>a[key]===b[key]);
+}
+
+function sameVersion(a,b){
+  return sameTarget(a,b) && a.branch===b.branch && a.sha===b.sha;
+}
+
+function repoEndpoint(target){ return `/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}`; }
+function contentEndpoint(target,ref){
+  return `${repoEndpoint(target)}/contents/${encodeURIComponent(target.path)}${ref ? "?ref="+encodeURIComponent(ref) : ""}`;
+}
+
+function publishIssue(){
+  if(publishing) return "게시 중입니다. 추가 편집은 다음 게시를 위해 보관됩니다.";
+  if(loading) return "원격 데이터를 불러오는 동안에는 게시할 수 없습니다.";
+  if(!editBase || !baseVerified) return "게시 기준을 확인할 수 없습니다. 편집본이 있으면 내보낸 뒤, GitHub에서 불러온 내용과 비교해 주세요.";
+  if(!sameTarget(editBase,targetFromInputs())) return "저장 대상이 변경되었습니다. 해당 대상의 데이터를 먼저 불러와 주세요.";
+  return "";
+}
+
+function updatePublishState(){
+  const issue = publishIssue();
+  $("btnPublish").disabled = !!issue;
+  $("publishConfirm").disabled = !!issue;
+  $("btnLoadFromGH").disabled = loading || publishing;
+  $("publishStatus").textContent = issue;
+  $("publishStatus").classList.toggle("hidden",!issue);
+}
+
+function guardPublish(){
+  const issue = publishIssue();
+  if(!issue) return true;
+  toast(issue,"error");
+  $("settingsStatus").textContent = "⚠️ "+issue;
+  $("settingsPanel").classList.remove("hidden");
+  return false;
 }
 
 // 붙여넣기 과정에서 섞여 들어간 공백·제로폭 문자 등을 제거한다.
@@ -112,22 +162,22 @@ function ghMessage(err){
     case 401: return "PAT가 올바르지 않거나 만료되었습니다. 새 토큰을 발급해 다시 입력해주세요.";
     case 403: return "권한이 없습니다. PAT에 Contents(쓰기) 권한이 있는지 확인해주세요. (fine-grained PAT는 해당 레포를 Repository access에 포함해야 합니다)";
     case 404: return `레포지토리 또는 파일을 찾을 수 없습니다 (${settings.owner}/${settings.repo}/${settings.path}). 경로와 PAT 권한을 확인해주세요.`;
-    case 409: return "파일이 다른 곳에서 먼저 변경되었습니다. 다시 불러온 뒤 게시해주세요.";
-    case 422: return "요청 형식이 올바르지 않습니다 (SHA 불일치 또는 브랜치 오류).";
+    case 409:
+    case 422: return "원격 기준과 충돌했거나 저장 요청이 거절되었습니다. 자동 덮어쓰기는 하지 않았습니다. 미게시 편집본은 보관되어 있으니 다시 불러온 내용과 비교해 주세요.";
     default: return err.message;
   }
 }
 
-async function ghFetch(endpoint, opts={}){
+async function ghFetch(endpoint, opts={}, connection=settings){
   const base = "https://api.github.com";
   const headers = { Accept:"application/vnd.github+json", ...opts.headers };
-  if(settings.pat){
-    const token = "Bearer "+settings.pat;
+  if(connection.pat){
+    const token = "Bearer "+connection.pat;
     // 헤더에 넣을 수 없는 문자가 있으면 fetch가 알아보기 힘든 예외를 던지므로 미리 걸러낸다
-    if(!/^[\x20-\x7e]*$/.test(token)) throw new GHError(0, validatePat()||"PAT에 사용할 수 없는 문자가 포함되어 있습니다");
+    if(!/^[\x20-\x7e]*$/.test(token)) throw new GHError(0, "PAT에 사용할 수 없는 문자가 포함되어 있습니다");
     headers.Authorization = token;
   }
-  const res = await fetch(base+endpoint, { ...opts, headers });
+  const res = await fetch(base+endpoint, { cache:"no-store", ...opts, headers });
   if(!res.ok){
     const body = await res.text();
     throw new GHError(res.status, body);
@@ -152,22 +202,38 @@ const DRAFT_KEY = "mcal_admin_draft";
 function saveDraft(){
   try{
     localStorage.setItem(DRAFT_KEY, JSON.stringify({
-      events: allEvents, highlights, onDemand, quickLinks, savedAt: new Date().toISOString(),
+      ...calendarData(), base:editBase, savedAt: new Date().toISOString(),
     }));
   } catch(e){ console.warn("draft 저장 실패", e); }
 }
 
-function loadDraft(){
-  try{ return JSON.parse(localStorage.getItem(DRAFT_KEY)); } catch(e){ return null; }
+function loadDraft(key=DRAFT_KEY){
+  try{ return JSON.parse(localStorage.getItem(key)); } catch(e){ return null; }
 }
 
 function clearDraft(){ localStorage.removeItem(DRAFT_KEY); }
 
+function exportDraft(){
+  const draft = dirty ? {...calendarData(),base:editBase,savedAt:new Date().toISOString()}
+    : loadDraft() || loadDraft(DRAFT_KEY+"_discarded");
+  if(!draft){ toast("내보낼 미게시 편집본이나 이전 백업이 없습니다.","info"); return; }
+  const url = URL.createObjectURL(new Blob([JSON.stringify(draft,null,2)],{type:"application/json"}));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "marketing-calendar-draft.json";
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),0);
+  toast("편집본을 내보냈습니다. 원격 내용과 비교한 뒤 필요한 변경만 반영해 주세요.","info");
+}
+
 function applyDraft(draft){
-  allEvents = (draft.events||[]).map(e=>({id:e.id||uid(),...e}));
-  highlights = draft.highlights||[];
-  onDemand   = draft.onDemand||[];
-  quickLinks = draft.quickLinks||[];
+  const loadedBase = baseVerified ? editBase : null;
+  applyLoadedJson(draft);
+  const base = draft.base;
+  editBase = base && ["owner","repo","path","branch"].every(key=>typeof base[key]==="string" && base[key])
+    && (base.sha===null || (typeof base.sha==="string" && base.sha))
+    ? Object.fromEntries(["owner","repo","path","branch","sha"].map(key=>[key,base[key]])) : null;
+  baseVerified = sameVersion(loadedBase,editBase);
 }
 
 async function testConnection(){
@@ -175,9 +241,10 @@ async function testConnection(){
   const status = $("settingsStatus");
   const patError = validatePat();
   if(patError){ status.textContent = "❌ "+patError; toast(patError,"error"); return; }
+  const connection = {...settings};
   status.textContent = "연결 확인 중…";
   try{
-    const repoData = await ghFetch(`/repos/${settings.owner}/${settings.repo}`);
+    const repoData = await ghFetch(repoEndpoint(connection),{},connection);
     const perms = repoData.permissions||{};
     if(!(perms.push||perms.admin)){
       status.textContent = "⚠️ 읽기만 가능합니다 — PAT에 Contents 쓰기 권한이 필요합니다";
@@ -185,11 +252,10 @@ async function testConnection(){
       return;
     }
     try{
-      const file = await ghFetch(`/repos/${settings.owner}/${settings.repo}/contents/${encodeURIComponent(settings.path)}?ref=${repoData.default_branch}`);
-      fileSha = file.sha;
-      status.textContent = `✅ 연결 정상 — 쓰기 가능 (${settings.path})`;
+      await ghFetch(contentEndpoint(connection,repoData.default_branch),{},connection);
+      status.textContent = `✅ 연결 정상 — 쓰기 가능 (${connection.path}). 게시 기준은 불러오기로 확인합니다.`;
     } catch(e){
-      if(e.status===404) status.textContent = `✅ 연결 정상 — ${settings.path}는 게시 시 새로 생성됩니다`;
+      if(e.status===404) status.textContent = `✅ 연결 정상 — 새 파일은 'GitHub에서 불러오기'에서 생성 기준을 확인해 주세요.`;
       else throw e;
     }
     toast("GitHub 연결 정상","success");
@@ -201,52 +267,122 @@ async function testConnection(){
 }
 
 async function autoLoadPublic(){
-  const owner = settings.owner || "janeeyye";
-  const repo = settings.repo || "marketing-calendar-public";
-  const path = settings.path || "marketing-events.json";
+  return loadRemoteCalendar({...settings,...targetFromInputs(),pat:""},true);
+}
+
+async function loadRemoteCalendar(connection,restoreDraft=false){
+  if(publishing){ toast("게시가 끝난 후 불러와 주세요.","error"); return; }
+  const sequence = ++loadSequence;
+  const revision = dataRevision;
+  loading = true;
+  updatePublishState();
   $("settingsStatus").textContent = "불러오는 중…";
   try{
-    // Raw CDN은 이전 내용을 반환할 수 있으므로 내용과 SHA를 같은 API 응답에서 읽는다.
-    const url = `https://api.github.com/repos/${owner}/${repo}/contents/${encodeURIComponent(path)}?t=${Date.now()}`;
-    const res = await fetch(url, {
-      cache:"no-store",
-      headers:{ Accept:"application/vnd.github+json" },
-    });
-    if(!res.ok) throw new GHError(res.status, await res.text());
-    const data = await res.json();
-    applyLoadedJson(parseGitHubJson(data));
-    fileSha = data.sha;
-    markClean();
-    $("settingsStatus").textContent = `✅ ${allEvents.length}개 이벤트 로드됨`;
-    toast(`${allEvents.length}개 이벤트를 불러왔습니다`,"success");
-    offerDraftRestore();
-    renderAll();
+    const repoData = await ghFetch(repoEndpoint(connection),{},connection);
+    if(!repoData.default_branch) throw new Error("저장소의 기본 브랜치를 확인할 수 없습니다.");
+    const target = {...connection,branch:repoData.default_branch};
+    let data;
+    let missing = false;
+    try{
+      data = await ghFetch(contentEndpoint(target,target.branch),{},connection);
+    } catch(err){
+      if(restoreDraft || !(err instanceof GHError) || err.status!==404) throw err;
+      missing = true;
+    }
+    if(sequence!==loadSequence || !sameTarget(target,targetFromInputs()) || revision!==dataRevision){
+      throw new Error("불러오는 동안 대상이나 편집 내용이 변경되었습니다. 편집본을 보관했으니 다시 불러와 주세요.");
+    }
+    if(!missing){
+      const json = parseGitHubJson(data);
+      validateCalendarJson(json);
+      if(typeof data.sha!=="string" || !data.sha) throw new Error("파일의 기준 SHA를 확인할 수 없습니다.");
+      if(!restoreDraft) backupDraft();
+      applyLoadedJson(json);
+      editBase = {owner:target.owner,repo:target.repo,path:target.path,branch:target.branch,sha:data.sha};
+      baseVerified = true;
+      markClean();
+      if(!restoreDraft) clearDraft();
+      $("settingsStatus").textContent = `✅ ${allEvents.length}개 이벤트 로드됨`;
+      toast(`${allEvents.length}개 이벤트를 불러왔습니다`,"success");
+    } else {
+      baseVerified = false;
+      if(!confirm(`${target.owner}/${target.repo} (${target.branch})의 ${target.path} 파일이 없습니다.\n현재 편집 내용을 이 대상의 새 파일로 게시할 기준을 설정할까요?\n다른 파일이 먼저 생성되면 게시는 차단됩니다.`)) return;
+      editBase = {owner:target.owner,repo:target.repo,path:target.path,branch:target.branch,sha:null};
+      baseVerified = true;
+      if(dirty) saveDraft();
+      $("settingsStatus").textContent = "✅ 새 파일 생성 기준 확인됨 — 현재 편집 내용을 게시할 수 있습니다.";
+    }
+    if(restoreDraft) offerDraftRestore();
   } catch(err){
+    if(sequence!==loadSequence) return;
+    baseVerified = false;
     $("settingsStatus").textContent = "❌ 로드 실패";
     toast("이벤트 불러오기 실패: "+ghMessage(err),"error");
     console.error(err);
-    offerDraftRestore();
-    renderAll();
+    if(restoreDraft) offerDraftRestore();
+  } finally {
+    if(sequence===loadSequence){
+      loading = false;
+      updatePublishState();
+      renderAll();
+    }
   }
 }
 
 function parseGitHubJson(data){
+  if(!data || typeof data.content!=="string") throw new Error("원격 파일의 JSON 내용을 확인할 수 없습니다.");
   const binary = atob(data.content.replace(/\s/g,""));
   const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
   return JSON.parse(new TextDecoder("utf-8").decode(bytes));
 }
 
+function validateCalendarJson(json){
+  const isObject = value=>value && typeof value==="object" && !Array.isArray(value);
+  const events = Array.isArray(json) ? json : (isObject(json) ? json.events : null);
+  if(!Array.isArray(events)) throw new Error("이벤트 배열 또는 events 배열이 있는 JSON이 필요합니다.");
+  const validDate = value=>{
+    if(typeof value!=="string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const date = new Date(value+"T00:00:00Z");
+    return !Number.isNaN(date.getTime()) && date.toISOString().slice(0,10)===value;
+  };
+  events.forEach((event,index)=>{
+    if(!isObject(event) || !validDate(event.startDate)
+      || (event.endDate!=null && event.endDate!=="" && (!validDate(event.endDate) || event.endDate<event.startDate))
+      || typeof event.solution!=="string"
+      || ["id","title","location","time","registrationUrl"].some(key=>event[key]!=null && typeof event[key]!=="string")){
+      throw new Error(`이벤트 ${index+1}의 날짜 또는 필드 형식이 올바르지 않습니다.`);
+    }
+  });
+  if(!Array.isArray(json)){
+    ["highlights","onDemand","quickLinks"].forEach(section=>{
+      if(json[section]!==undefined && (!Array.isArray(json[section]) || json[section].some(item=>!isObject(item)))){
+        throw new Error(`${section}는 항목 객체의 배열이어야 합니다.`);
+      }
+    });
+  }
+}
+
+function calendarData(){ return {events:allEvents,highlights,onDemand,quickLinks}; }
+
 function applyLoadedJson(json){
+  validateCalendarJson(json);
   allEvents = (Array.isArray(json) ? json : (json.events||[])).map(e=>({id:e.id||uid(),...e}));
   highlights = Array.isArray(json) ? [] : (json.highlights||[]);
   onDemand   = Array.isArray(json) ? [] : (json.onDemand||[]);
   quickLinks = Array.isArray(json) ? [] : (json.quickLinks||[]);
+  dataRevision++;
+}
+
+function backupDraft(){
+  const draft = loadDraft();
+  if(draft) localStorage.setItem(DRAFT_KEY+"_discarded",JSON.stringify(draft));
 }
 
 // 게시되지 않은 로컬 편집이 있으면 공개본으로 덮어쓰지 않고 복구 여부를 묻는다
 function offerDraftRestore(){
   const draft = loadDraft();
   if(!draft || !draft.savedAt) return;
+  try{ validateCalendarJson(draft); } catch(err){ toast("미게시 편집본 복구 불가: "+err.message,"error"); return; }
 
   // 공개본과 내용이 같으면 물어볼 필요가 없다
   const current = JSON.stringify({ events:allEvents, highlights, onDemand, quickLinks });
@@ -254,13 +390,14 @@ function offerDraftRestore(){
     events: draft.events||[], highlights: draft.highlights||[],
     onDemand: draft.onDemand||[], quickLinks: draft.quickLinks||[],
   });
-  if(current === saved){ clearDraft(); return; }
+  if(current === saved && baseVerified && sameVersion(editBase,draft.base)){ clearDraft(); return; }
 
   const when = new Date(draft.savedAt).toLocaleString("ko-KR");
   if(confirm(`아직 게시하지 않은 편집 내용이 있습니다 (${when}).\n복구하시겠습니까?\n\n[취소]를 누르면 공개 캘린더 내용으로 시작합니다.`)){
     applyDraft(draft);
     markDirty();
-    $("settingsStatus").textContent = `✏️ 미게시 편집본 복구됨 (이벤트 ${allEvents.length}개)`;
+    $("settingsStatus").textContent = `✏️ 미게시 편집본 복구됨 (이벤트 ${allEvents.length}개)`+
+      (baseVerified ? "" : " — 원격 기준과 다르거나 기준 정보가 없습니다. 다시 불러온 내용과 비교해야 게시할 수 있습니다.");
     toast("미게시 편집 내용을 복구했습니다","info");
   } else {
     // 실수로 거절하거나 브라우저가 dialog를 차단한 경우를 대비해 바로 지우지 않고 백업해 둔다
@@ -271,51 +408,23 @@ function offerDraftRestore(){
 
 async function loadFromGitHub(){
   readSettingsFromInputs();
-  if(!settings.owner||!settings.repo||!settings.path){
-    toast("먼저 GitHub 설정을 입력해주세요","error"); return;
-  }
-  if(dirty && !confirm("게시하지 않은 변경사항이 있습니다. GitHub 내용으로 덮어쓸까요?")) return;
-  $("settingsStatus").textContent = "불러오는 중…";
-  try{
-    const data = await ghFetch(`/repos/${settings.owner}/${settings.repo}/contents/${encodeURIComponent(settings.path)}`);
-    applyLoadedJson(parseGitHubJson(data));
-    fileSha = data.sha;
-    clearDraft();
-    markClean();
-    $("settingsStatus").textContent = `✅ ${allEvents.length}개 이벤트 로드됨`;
-    toast(`${allEvents.length}개 이벤트를 불러왔습니다`,"success");
-    renderAll();
-  } catch(err){
-    $("settingsStatus").textContent = "❌ 로드 실패";
-    toast("GitHub에서 불러오기 실패: "+ghMessage(err),"error");
-    console.error(err);
-  }
+  if(dirty && !confirm("미게시 편집본을 백업하고 원격 기준을 확인할까요?\n파일이 있으면 불러온 내용으로 교체합니다. 이전 편집은 백업에 보관됩니다.")) return;
+  return loadRemoteCalendar({...settings});
 }
 
-// 게시 직전에 항상 최신 SHA를 다시 읽는다 (오래된 SHA로 인한 409 방지)
-async function fetchLatestSha(branch){
-  try{
-    const ref = branch ? `?ref=${encodeURIComponent(branch)}` : "";
-    const data = await ghFetch(`/repos/${settings.owner}/${settings.repo}/contents/${encodeURIComponent(settings.path)}${ref}`);
-    return data.sha;
-  } catch(e){
-    if(e instanceof GHError && e.status===404) return null; // 새 파일
-    throw e;
-  }
-}
-
-async function putContent(content, msg, sha, branch){
-  const body = { message: msg, content, branch };
-  if(sha) body.sha = sha;
-  return ghFetch(`/repos/${settings.owner}/${settings.repo}/contents/${encodeURIComponent(settings.path)}`,{
+async function putContent(content, msg, base, connection){
+  const body = { message:msg, content, branch:base.branch };
+  if(base.sha) body.sha = base.sha;
+  return ghFetch(contentEndpoint(base),{
     method:"PUT",
     headers:{"Content-Type":"application/json"},
     body: JSON.stringify(body),
-  });
+  },connection);
 }
 
 async function publishToGitHub(){
   readSettingsFromInputs();
+  if(!guardPublish()) return;
   const patError = validatePat();
   if(patError){
     toast(patError,"error");
@@ -323,7 +432,15 @@ async function publishToGitHub(){
     $("settingsPanel").classList.remove("hidden");
     return;
   }
-  if(!settings.owner||!settings.repo||!settings.path){ toast("Owner/Repo/Path를 입력해주세요","error"); return; }
+  const jsonObj = calendarData();
+  try{ validateCalendarJson(jsonObj); } catch(err){ toast("게시 불가: "+err.message,"error"); return; }
+  if(jsonObj.events.length===0 && !confirm("이벤트가 0개입니다. 공개 캘린더의 모든 이벤트를 비우는 내용을 게시할까요?\n취소하면 원격 파일은 변경되지 않습니다.")) return;
+  const base = {...editBase};
+  const connection = {...settings};
+  const revision = dataRevision;
+  const jsonText = JSON.stringify(jsonObj, null, 2);
+  publishing = true;
+  updatePublishState();
 
   const btn = $("publishConfirm");
   const btnLabel = btn.textContent;
@@ -331,58 +448,51 @@ async function publishToGitHub(){
   btn.textContent = "게시 중…";
 
   const msg = $("commitMessage").value.trim() || "캘린더 업데이트";
-  const jsonObj = { events:allEvents, highlights, onDemand, quickLinks };
-  const jsonText = JSON.stringify(jsonObj, null, 2);
-
   try{
     const content = toBase64Utf8(jsonText);
 
-    const repoData = await ghFetch(`/repos/${settings.owner}/${settings.repo}`);
-    const branch = repoData.default_branch || "main";
+    const repoData = await ghFetch(repoEndpoint(connection),{},connection);
+    if(repoData.default_branch!==base.branch) throw new Error("기본 브랜치가 변경되었습니다. 다시 불러온 내용과 비교해 주세요.");
     const perms = repoData.permissions||{};
     if(!(perms.push||perms.admin)){
       throw new GHError(403, "no write permission");
     }
 
-    let sha = await fetchLatestSha(branch);
-    let res;
-    try{
-      res = await putContent(content, msg, sha, branch);
-    } catch(e){
-      // 다른 곳에서 먼저 변경된 경우 최신 SHA로 1회 자동 재시도
-      if(e instanceof GHError && (e.status===409 || e.status===422)){
-        sha = await fetchLatestSha(branch);
-        res = await putContent(content, msg, sha, branch);
-      } else throw e;
-    }
-
-    fileSha = res.content.sha;
-    clearDraft();
-    markClean();
+    const res = await putContent(content, msg, base, connection);
+    if(!res.content?.sha || !res.commit?.sha) throw new Error("저장 응답의 버전을 확인할 수 없습니다. 다시 불러와 비교해 주세요.");
+    editBase = {...base,sha:res.content.sha};
+    baseVerified = true;
+    const editedDuringPublish = revision!==dataRevision;
+    if(editedDuringPublish) markDirty();
+    else { clearDraft(); markClean(); }
     closeModal("publishModal");
-    toast("✅ 게시 완료! 공개 사이트 반영까지 1~2분 걸릴 수 있습니다","success");
-    verifyPublished(res.commit.sha, jsonText);
+    toast(editedDuringPublish ? "✅ 게시 완료. 게시 중 추가한 편집은 미게시 편집본으로 보관했습니다." : "✅ 게시 완료! 공개 사이트 반영까지 1~2분 걸릴 수 있습니다","success");
+    await verifyPublished(res.commit.sha,jsonText,connection,editedDuringPublish);
   } catch(err){
+    baseVerified = false;
+    if(dirty) saveDraft();
     toast("게시 실패: "+ghMessage(err),"error");
     $("settingsStatus").textContent = "❌ 게시 실패 — "+ghMessage(err);
     $("settingsPanel").classList.remove("hidden");
     console.error(err);
   } finally {
-    btn.disabled = false;
+    publishing = false;
     btn.textContent = btnLabel;
+    updatePublishState();
   }
 }
 
 // 이벤트 수가 같아도 제목·링크가 다를 수 있으므로 저장한 커밋의 전체 내용을 대조한다.
-async function verifyPublished(commitSha, expectedText){
+async function verifyPublished(commitSha, expectedText, connection, editedDuringPublish){
   try{
-    const data = await ghFetch(`/repos/${settings.owner}/${settings.repo}/contents/${encodeURIComponent(settings.path)}?ref=${encodeURIComponent(commitSha)}`);
+    const data = await ghFetch(contentEndpoint(connection,commitSha),{},connection);
     const json = parseGitHubJson(data);
     if(JSON.stringify(json)!==JSON.stringify(JSON.parse(expectedText))){
       throw new Error("저장된 내용이 게시한 내용과 다릅니다");
     }
     const count = (Array.isArray(json)?json:(json.events||[])).length;
-    $("settingsStatus").textContent = `✅ GitHub 저장 확인됨 (이벤트 ${count}개) — 공개 사이트는 배포 후 반영`;
+    $("settingsStatus").textContent = `✅ GitHub 저장 확인됨 (이벤트 ${count}개) — 공개 사이트는 배포 후 반영`+
+      (editedDuringPublish || dirty ? " · 추가 편집은 아직 게시되지 않았습니다." : "");
   } catch(e){
     $("settingsStatus").textContent = "⚠️ 저장 요청은 성공했지만 내용 확인 실패 — "+ghMessage(e);
     console.error(e);
@@ -586,12 +696,22 @@ function renderEventList(){
 function esc(s){ const d=document.createElement("div"); d.textContent=s; return d.innerHTML; }
 
 // ── Render Sidebar Panels (public-page style with edit controls) ──
+function byDisplayOrder(items){
+  return [...items].sort((a,b)=>{
+    const aOrder = Number.isFinite(Number(a.displayOrder)) ? Number(a.displayOrder) : Number.MAX_SAFE_INTEGER;
+    const bOrder = Number.isFinite(Number(b.displayOrder)) ? Number(b.displayOrder) : Number.MAX_SAFE_INTEGER;
+    return aOrder-bOrder;
+  });
+}
+
 function renderSidebarPanel(section, items, containerId){
   const container = $(containerId);
   container.innerHTML = "";
+  const ordered = byDisplayOrder(items);
 
   if(section==="highlights"){
-    items.forEach((item, idx)=>{
+    ordered.forEach(item=>{
+      const idx = items.indexOf(item);
       const hex = SOLUTION_HEX[item.solution]||"#6b7280";
       const card = document.createElement("div");
       card.className = "highlight-card";
@@ -616,7 +736,8 @@ function renderSidebarPanel(section, items, containerId){
       container.appendChild(card);
     });
   } else if(section==="onDemand"){
-    items.forEach((item, idx)=>{
+    ordered.forEach(item=>{
+      const idx = items.indexOf(item);
       const row = document.createElement("div");
       row.className = "ondemand-item";
       row.addEventListener("click", ()=>openEditSidebarItem(section, idx));
@@ -639,7 +760,8 @@ function renderSidebarPanel(section, items, containerId){
       container.appendChild(row);
     });
   } else {
-    items.forEach((item, idx)=>{
+    ordered.forEach(item=>{
+      const idx = items.indexOf(item);
       const row = document.createElement("div");
       row.className = "quicklink-item";
       row.addEventListener("click", ()=>openEditSidebarItem(section, idx));
@@ -796,20 +918,24 @@ function saveSidebarItem(){
 
 // ── Dirty tracking ──
 function markDirty(){
+  dataRevision++;
   dirty = true;
   $("btnPublish").textContent = "🚀 게시 (변경사항 있음)";
   $("btnPublish").style.animation = "none";
   void $("btnPublish").offsetWidth; // reflow
   saveDraft();
+  updatePublishState();
 }
 
 function markClean(){
   dirty = false;
   $("btnPublish").textContent = "🚀 게시";
+  updatePublishState();
 }
 
 // ── Publish flow ──
 function openPublishDialog(){
+  if(!guardPublish()) return;
   const note = dirty ? "" : `<br><span class="publish-note">변경사항이 없지만 현재 내용을 그대로 다시 게시할 수 있습니다.</span>`;
   $("publishStats").innerHTML = `
     📅 이벤트: <strong>${allEvents.length}</strong>개<br>
@@ -856,32 +982,43 @@ function switchSidebarTab(section){
 
 // ── File import (drag & drop / file picker for JSON) ──
 function handleFileImport(file){
+  if(loading || publishing){ toast("불러오기 또는 게시가 끝난 후 JSON을 가져와 주세요.","error"); return; }
+  const revision = dataRevision;
+  const target = targetFromInputs();
   const reader = new FileReader();
   reader.onload = function(e){
     try{
+      if(loading || publishing || revision!==dataRevision || !sameTarget(target,targetFromInputs())){
+        throw new Error("파일을 읽는 동안 대상이나 편집 내용이 변경되었습니다. 다시 가져와 주세요.");
+      }
       const json = JSON.parse(e.target.result);
-      allEvents = (Array.isArray(json) ? json : (json.events||[])).map((ev,i)=>({id:ev.id||uid(),...ev}));
-      highlights = Array.isArray(json)?[]:(json.highlights||[]);
-      onDemand = Array.isArray(json)?[]:(json.onDemand||[]);
-      quickLinks = Array.isArray(json)?[]:(json.quickLinks||[]);
+      if(!Array.isArray(json) && Object.prototype.hasOwnProperty.call(json,"base")) applyDraft(json);
+      else applyLoadedJson(json);
       markDirty(); renderAll();
       toast(`JSON 파일에서 ${allEvents.length}개 이벤트를 불러왔습니다`,"success");
     } catch(err){
-      toast("JSON 파싱 실패: "+err.message,"error");
+      toast("JSON 가져오기 실패: "+err.message,"error");
     }
   };
+  reader.onerror = ()=>toast("JSON 파일을 읽지 못했습니다.","error");
   reader.readAsText(file);
 }
 
 // ── Init ──
 document.addEventListener("DOMContentLoaded", ()=>{
   loadSettings();
+  updatePublishState();
 
   // Settings
   $("settingsToggle").addEventListener("click", ()=>$("settingsPanel").classList.toggle("hidden"));
   $("btnSaveSettings").addEventListener("click", saveSettings);
   $("btnTestConnection").addEventListener("click", testConnection);
   $("btnLoadFromGH").addEventListener("click", loadFromGitHub);
+  $("btnExportDraft").addEventListener("click", exportDraft);
+  ["inputOwner","inputRepo","inputPath"].forEach(id=>{
+    $(id).addEventListener("input", updatePublishState);
+    $(id).addEventListener("change", updatePublishState);
+  });
 
   // 붙여넣기 직후 바로 문제를 알려준다
   $("inputPAT").addEventListener("input", ()=>{

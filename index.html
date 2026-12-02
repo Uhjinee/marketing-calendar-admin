@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="./admin.css?v=20261202-1" />
+  <link rel="stylesheet" href="./admin.css?v=20261202-2" />
 </head>
 <body>
   <div class="page">
@@ -22,7 +22,7 @@
           </label>
           <label>
             <span>Repo Owner</span>
-            <input type="text" id="inputOwner" placeholder="janeeyye" />
+            <input type="text" id="inputOwner" placeholder="Uhjinee" />
           </label>
           <label>
             <span>Repo Name</span>
@@ -37,6 +37,7 @@
           <button class="btn btn-primary" id="btnSaveSettings">설정 저장</button>
           <button class="btn btn-ghost" id="btnTestConnection">연결 테스트</button>
           <button class="btn btn-ghost" id="btnLoadFromGH">GitHub에서 불러오기</button>
+          <button class="btn btn-ghost" id="btnExportDraft">편집본 내보내기</button>
           <span class="settings-status" id="settingsStatus"></span>
         </div>
       </div>
@@ -55,9 +56,10 @@
         </div>
         <div class="header-right">
           <button class="btn btn-accent" id="btnAddEvent">＋ 이벤트 추가</button>
-          <button class="btn btn-publish" id="btnPublish">🚀 게시</button>
+          <button class="btn btn-publish" id="btnPublish" disabled>🚀 게시</button>
         </div>
       </header>
+      <p class="publish-note" id="publishStatus" role="status">원격 데이터를 불러온 뒤 게시할 수 있습니다.</p>
 
       <div class="filter-controls">
         <div class="filter-toolbar">
@@ -259,7 +261,7 @@
         </div>
         <div class="form-actions">
           <button class="btn btn-ghost" id="publishCancel">취소</button>
-          <button class="btn btn-publish" id="publishConfirm">🚀 게시하기</button>
+          <button class="btn btn-publish" id="publishConfirm" disabled>🚀 게시하기</button>
         </div>
       </div>
     </div>
@@ -268,6 +270,6 @@
   <!-- Toast -->
   <div class="toast hidden" id="toast"></div>
 
-  <script src="./admin.js?v=20261202-1"></script>
+  <script src="./admin.js?v=20261202-2"></script>
 </body>
 </html>
