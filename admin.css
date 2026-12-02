@@ -81,12 +81,40 @@ body{font-family:var(--font);background:var(--bg);color:var(--foreground);line-h
 .view-panel{min-height:400px}
 
 /* ── Filters ── */
-.filters{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
-.filter-pill{
-  padding:5px 14px;border-radius:20px;border:1px solid var(--border);
-  background:var(--card);color:var(--foreground);font:500 12px var(--font);cursor:pointer;
+.filter-controls{margin-bottom:12px}
+.filter-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;margin-bottom:12px}
+.filters{display:flex;gap:8px;flex-wrap:wrap;min-width:0}
+.filter-reset,.filter-pill{
+  display:inline-grid;place-items:center;white-space:nowrap;line-height:20px;
+  padding:5px 9px;border:2px solid;font:400 14px/20px var(--font);cursor:pointer;
 }
-.filter-pill.active{color:#fff}
+.filter-reset::after,.filter-pill::after{
+  content:attr(aria-label);grid-area:1 / 1;font-weight:700;visibility:hidden;
+}
+.filter-label{grid-area:1 / 1}
+.filter-reset{flex-shrink:0;border-color:var(--border);border-radius:8px;background:var(--card);color:var(--foreground)}
+.filter-reset:not(.active):hover{background:var(--bg)}
+.filter-reset.active{background:var(--foreground);color:var(--card);border-color:var(--foreground);font-weight:700}
+.filter-status{
+  position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;
+  clip:rect(0,0,0,0);white-space:nowrap;border:0;
+}
+.filter-note,.calendar-legend{margin:0;font-size:12px;line-height:1.5;color:var(--muted)}
+.calendar-legend{display:flex;justify-content:flex-end;align-items:flex-start;gap:6px;padding:8px 12px}
+.calendar-legend-dot{flex:0 0 8px;height:8px;margin-top:5px;border-radius:50%;background:var(--sol-all-csas)}
+.filter-pill{
+  --filter-color:var(--foreground);
+  border-radius:999px;border-color:color-mix(in oklab,var(--filter-color) 85%,black);
+  background:color-mix(in oklab,var(--filter-color) 24%,var(--card));
+  color:color-mix(in oklab,var(--filter-color) 55%,black);
+}
+.filter-pill.active{
+  background:var(--filter-color);color:#fff;
+  border-color:color-mix(in oklab,var(--filter-color) 65%,black);font-weight:700;
+}
+.filter-pill:focus-visible,.filter-reset:focus-visible{
+  outline:2px solid var(--foreground);outline-offset:3px;
+}
 
 /* ── Content layout (calendar + sidebar) ── */
 .content-layout{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:18px;align-items:start}

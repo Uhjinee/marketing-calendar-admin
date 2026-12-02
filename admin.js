@@ -4,6 +4,8 @@
 
 // ── Constants ──
 const SOLUTIONS = ["AI Business Solutions","Cloud and AI Platforms","Security","All CSAs"];
+const ALL_CSAS = "All CSAs";
+const SELECTABLE_SOLUTIONS = SOLUTIONS.filter(sol=>sol!==ALL_CSAS);
 const SOLUTION_LABEL = {
   "AI Business Solutions":"Copilot","Cloud and AI Platforms":"Cloud & AI",
   "Security":"Security","All CSAs":"Multi-Solution",
@@ -25,7 +27,8 @@ let highlights = [];
 let onDemand = [];
 let quickLinks = [];
 let currentDate = new Date();
-let activeFilters = new Set(SOLUTIONS);
+let activeFilters = new Set(SELECTABLE_SOLUTIONS);
+let showAllSolutions = true;
 let dirty = false;           // unsaved changes
 
 // ── DOM refs ──
@@ -415,16 +418,21 @@ function openModal(id){ $(id).classList.remove("hidden"); }
 function closeModal(id){ $(id).classList.add("hidden"); }
 
 // ── Render Calendar ──
+function getFilteredEvents(){
+  const q = ($("listSearch").value||"").trim().toLowerCase();
+  return allEvents.filter(ev=>
+    (showAllSolutions || ev.solution===ALL_CSAS || activeFilters.has(ev.solution)) &&
+    (!q || (ev.title||"").toLowerCase().includes(q) || (ev.location||"").toLowerCase().includes(q))
+  );
+}
+
 function renderCalendar(){
   $("monthTitle").textContent = `${currentDate.getFullYear()}년 ${currentDate.getMonth()+1}월`;
   const days = calGrid(currentDate.getFullYear(), currentDate.getMonth());
   const grid = $("calendarGrid");
   grid.innerHTML = "";
 
-  const filtered = allEvents.filter(ev=>{
-    if(ev.solution==="All CSAs") return SOLUTIONS.some(s=>s!=="All CSAs"&&activeFilters.has(s))||activeFilters.has("All CSAs");
-    return activeFilters.has(ev.solution);
-  });
+  const filtered = getFilteredEvents();
 
   days.forEach(day=>{
     const cell = document.createElement("div");
@@ -506,23 +514,37 @@ function renderCalendar(){
 function renderFilters(){
   const bar = $("filterBar");
   bar.innerHTML = "";
-  SOLUTIONS.forEach(sol=>{
+  $("resetFiltersBtn").classList.toggle("active", showAllSolutions);
+  $("resetFiltersBtn").setAttribute("aria-pressed", String(showAllSolutions));
+  $("filterStatus").textContent = showAllSolutions ? "전체 보기 중" : `솔루션 ${activeFilters.size}개 선택됨`;
+  SELECTABLE_SOLUTIONS.forEach(sol=>{
     const pill = document.createElement("button");
     pill.type = "button";
     pill.className = "filter-pill";
-    pill.textContent = SOLUTION_LABEL[sol]||sol;
-    const isActive = sol==="All CSAs"
-      ? SOLUTIONS.some(s=>s!=="All CSAs"&&activeFilters.has(s))||activeFilters.has("All CSAs")
-      : activeFilters.has(sol);
-    if(isActive){
-      pill.classList.add("active");
-      pill.style.background = SOLUTION_COLOR[sol];
-      pill.style.color = "#fff";
-    }
+    const label = SOLUTION_LABEL[sol]||sol;
+    pill.setAttribute("aria-label", label);
+    const span = document.createElement("span");
+    span.className = "filter-label";
+    span.textContent = label;
+    pill.appendChild(span);
+    const isActive = !showAllSolutions && activeFilters.has(sol);
+    pill.classList.toggle("active", isActive);
+    pill.setAttribute("aria-pressed", String(isActive));
+    pill.style.setProperty("--filter-color", SOLUTION_COLOR[sol]);
     pill.addEventListener("click",()=>{
-      if(activeFilters.has(sol)) activeFilters.delete(sol); else activeFilters.add(sol);
-      if(activeFilters.size===0) SOLUTIONS.forEach(s=>activeFilters.add(s));
-      renderFilters(); renderCalendar();
+      const hadFocus = document.activeElement===pill;
+      if(showAllSolutions){
+        showAllSolutions = false;
+        activeFilters = new Set([sol]);
+      } else if(activeFilters.has(sol)){
+        activeFilters.delete(sol);
+        showAllSolutions = activeFilters.size===0;
+      } else {
+        activeFilters.add(sol);
+      }
+      if(showAllSolutions) activeFilters = new Set(SELECTABLE_SOLUTIONS);
+      renderFilters(); renderCalendar(); renderEventList();
+      if(hadFocus) bar.children[SELECTABLE_SOLUTIONS.indexOf(sol)].focus();
     });
     bar.appendChild(pill);
   });
@@ -532,12 +554,7 @@ function renderFilters(){
 function renderEventList(){
   const tbody = $("eventTableBody");
   tbody.innerHTML = "";
-  const q = ($("listSearch").value||"").trim().toLowerCase();
-  const solFilter = $("listSolutionFilter").value;
-
-  let list = [...allEvents];
-  if(q) list = list.filter(ev=>(ev.title||"").toLowerCase().includes(q)||(ev.location||"").toLowerCase().includes(q));
-  if(solFilter) list = list.filter(ev=>ev.solution===solFilter);
+  const list = getFilteredEvents();
   list.sort((a,b)=>(a.startDate||"").localeCompare(b.startDate||""));
 
   list.forEach(ev=>{
@@ -913,9 +930,13 @@ document.addEventListener("DOMContentLoaded", ()=>{
   $("publishCancel").addEventListener("click", ()=>closeModal("publishModal"));
   $("publishModalClose").addEventListener("click", ()=>closeModal("publishModal"));
 
-  // List search/filter
-  $("listSearch").addEventListener("input", renderEventList);
-  $("listSolutionFilter").addEventListener("change", renderEventList);
+  // Calendar/list search and solution filters
+  $("listSearch").addEventListener("input", ()=>{ renderCalendar(); renderEventList(); });
+  $("resetFiltersBtn").addEventListener("click", ()=>{
+    showAllSolutions = true;
+    activeFilters = new Set(SELECTABLE_SOLUTIONS);
+    renderFilters(); renderCalendar(); renderEventList();
+  });
 
   // Close modals on backdrop click
   ["eventModal","sidebarModal","publishModal"].forEach(id=>{

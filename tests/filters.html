@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Admin filter regression</title>
+<h1>Admin filter regression</h1>
+<p>Serve the repository over HTTP and open this page. All settings, drafts and GitHub requests in the embedded Admin are isolated fixtures; no event data is published.</p>
+<pre id="results">Running...</pre>
+<iframe id="app" title="Fixture Admin" style="width:1280px;height:900px;border:0"></iframe>
+<script>
+(async()=>{
+  const results = document.getElementById("results");
+  const checks = [];
+  function check(condition, message){
+    if(!condition) throw new Error(message);
+    checks.push(message);
+  }
+  async function waitFor(predicate){
+    for(let i=0;i<100;i++){
+      if(predicate()) return;
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    throw new Error("Fixture Admin did not become ready");
+  }
+  function bootstrap(){
+    const now = new Date();
+    const date = day=>`${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,"0")}-${day}`;
+    const event = (id,solution,location="Seoul")=>({
+      id,title:`Fixture ${id}`,solution,startDate:date("10"),endDate:"",
+      location,time:"14:00",registrationUrl:"https://example.test/register",
+    });
+    const fixture = {
+      events:[
+        event("copilot","AI Business Solutions"),
+        event("cloud","Cloud and AI Platforms"),
+        event("security","Security"),
+        {...event("multi","All CSAs"),endDate:date("12")},
+        {...event("outside","Security"),startDate:"2020-01-01"},
+      ],
+      highlights:[{title:"Fixture highlight",solution:"All CSAs",url:"https://example.test/highlight"}],
+      onDemand:[{title:"Fixture replay",solution:"AI Business Solutions"}],
+      quickLinks:[{title:"Fixture link",url:"https://example.test/link"}],
+    };
+    const storage = new Map();
+    Object.defineProperty(window,"localStorage",{value:{
+      getItem:key=>storage.get(key)||null,
+      setItem:(key,value)=>storage.set(key,String(value)),
+      removeItem:key=>storage.delete(key),
+    }});
+    const harness = window.fixtureHarness = {fixture,storage,puts:[],reads:[],conflict:false};
+    window.confirm = ()=>true;
+    window.fetch = async(input,options={})=>{
+      const url = new URL(input);
+      if(url.origin!=="https://api.github.com") throw new Error("Blocked non-fixture request");
+      const method = options.method||"GET";
+      if(method==="PUT"){
+        const body = JSON.parse(options.body);
+        harness.puts.push({url:url.pathname,body});
+        if(harness.conflict){
+          harness.conflict = false;
+          return new Response("Fixture conflict",{status:409});
+        }
+        harness.published = body.content;
+        return Response.json({content:{sha:"fixture-saved"},commit:{sha:"fixture-commit"}});
+      }
+      if(method!=="GET") throw new Error("Blocked unexpected fixture method");
+      harness.reads.push(url.pathname+url.search);
+      if(!url.pathname.includes("/contents/")){
+        return Response.json({default_branch:"fixture-branch",permissions:{push:true}});
+      }
+      return Response.json({
+        sha:"fixture-latest",
+        content:url.searchParams.get("ref")==="fixture-commit"
+          ? harness.published
+          : btoa(unescape(encodeURIComponent(JSON.stringify(fixture)))),
+      });
+    };
+  }
+  try{
+    const base = new URL("../",location.href);
+    const source = await (await fetch(new URL("index.html",base))).text();
+    const frame = document.getElementById("app");
+    frame.srcdoc = source.replace("<head>",`<head><base href="${base.href}"><script>(${bootstrap.toString()})();<\/script>`);
+    await waitFor(()=>frame.contentWindow.fixtureHarness && frame.contentDocument.querySelectorAll(".event-card").length===4);
+    const app = frame.contentWindow;
+    const doc = frame.contentDocument;
+    await doc.fonts.ready;
+    const $ = id=>doc.getElementById(id);
+    const pill = i=>$("filterBar").children[i];
+    const reset = ()=>$("resetFiltersBtn").click();
+    const titles = ()=>[...doc.querySelectorAll("#calendarGrid .event-title")].map(el=>el.textContent).sort().join(",");
+    const rows = ()=>[...doc.querySelectorAll("#eventTableBody tr")].map(el=>el.cells[0].textContent).sort().join(",");
+    const expected = (...ids)=>ids.map(id=>`Fixture ${id}`).sort().join(",");
+    const geometry = ()=>[...doc.querySelectorAll(".filter-reset,.filter-pill")].map(el=>{
+      const r=el.getBoundingClientRect();return [r.x,r.y,r.width,r.height];
+    });
+    const originalGeometry = JSON.stringify(geometry());
+    const unchangedSize = ()=>check(JSON.stringify(geometry())===originalGeometry,"Filter dimensions and positions remain unchanged");
+    const h = app.fixtureHarness;
+    const fixtureBefore = JSON.stringify(h.fixture);
+    check($("resetFiltersBtn").getAttribute("aria-pressed")==="true","Default is explicit All mode");
+    check($("filterBar").children.length===3 && !doc.querySelector("#filterBar .active"),"Only three solution toggles, all initially inactive");
+    check(titles()===expected("copilot","cloud","security","multi"),"Default calendar shows every current-month event");
+    check(rows()===expected("copilot","cloud","security","multi","outside"),"Event list retains its all-date scope");
+    check(doc.querySelector(".calendar-legend").textContent.includes("Multi-Solution · 솔루션 공통 행사"),"Common-event legend replaces the Multi toggle");
+    check($("formSolution").querySelector('[value="All CSAs"]') && $("sFormSolution").querySelector('[value="All CSAs"]'),"Both editing forms retain Multi-Solution");
+    for(const i of [0,1,2]){
+      reset();
+      const button = pill(i);
+      button.focus();button.click();
+      check(titles()===expected(["copilot","cloud","security"][i],"multi"),"First solution click isolates that solution plus common events");
+      check(doc.activeElement===pill(i),"Keyboard focus survives filter rendering");
+      unchangedSize();
+      pill(i).click();
+      check($("resetFiltersBtn").getAttribute("aria-pressed")==="true","Last deselection returns to All");
+    }
+    pill(0).click();pill(1).click();
+    check(titles()===expected("copilot","cloud","multi"),"Multiple solutions combine with common events");
+    pill(2).click();
+    check($("resetFiltersBtn").getAttribute("aria-pressed")==="false" && doc.querySelectorAll("#filterBar .active").length===3,"Selecting every individual solution does not enter All mode");
+    unchangedSize();
+    pill(1).click();
+    check(titles()===expected("copilot","security","multi"),"Deselecting after selecting all removes only that solution");
+    pill(0).click();pill(2).click();
+    check($("resetFiltersBtn").classList.contains("active"),"Final individual deselection restores All");
+    unchangedSize();
+    for(let mask=1;mask<8;mask++){
+      reset();
+      for(let i=0;i<3;i++) if(mask & (1<<i)) pill(i).click();
+      check(titles().includes("Fixture multi") && rows().includes("Fixture multi"),"Common events survive solution combination "+mask);
+    }
+    reset();pill(0).click();
+    const search = text=>{ $("listSearch").value=text;$("listSearch").dispatchEvent(new app.Event("input")); };
+    search("  MULTI ");
+    check(titles()===expected("multi") && rows()===expected("multi"),"Search is trimmed, case-insensitive and combined with solution filters");
+    search("cloud");
+    check(titles()==="" && rows()==="","Search cannot include an unselected solution");
+    reset();
+    check(titles()===expected("cloud"),"All reset preserves the search query");
+    search("SeOuL");
+    check(titles()===expected("copilot","cloud","security","multi"),"Search also matches location");
+    search("no fixture matches");
+    check(titles()==="" && rows()==="","Nonmatching search returns no events");
+    search("");
+    check(JSON.stringify(h.fixture)===fixtureBefore && !h.storage.has("mcal_admin_draft"),"Filtering and searching never mutate data or create drafts");
+    check($("btnPublish").textContent==="🚀 게시","Filters do not mark Admin dirty");
+
+    doc.querySelector("#calendarGrid .event-card").click();
+    check(!$("eventModal").classList.contains("hidden"),"Calendar cards still open the event editor");
+    $("eventFormCancel").click();
+    $("btnAddEvent").click();
+    $("formTitle").value="Fixture added common";
+    $("formSolution").value="All CSAs";
+    $("formStartDate").value=h.fixture.events[0].startDate;
+    $("eventForm").requestSubmit();
+    check(titles().includes("Fixture added common") && h.storage.has("mcal_admin_draft"),"Adding Multi-Solution saves a local draft");
+    const draftAfterAdd = h.storage.get("mcal_admin_draft");
+    pill(2).click();
+    check(titles().includes("Fixture added common") && h.storage.get("mcal_admin_draft")===draftAfterAdd,"Filtering preserves dirty drafts and newly added common events");
+    const addedRow = [...doc.querySelectorAll("#eventTableBody tr")].find(row=>row.cells[0].textContent==="Fixture added common");
+    addedRow.querySelector("button").click();
+    check($("formSolution").value==="All CSAs","List edit retains the event solution");
+    $("formTitle").value="Fixture edited common";
+    $("eventForm").requestSubmit();
+    check(titles().includes("Fixture edited common"),"Editing refreshes the filtered calendar");
+    app.markClean();
+    app.applyLoadedJson(structuredClone(h.fixture));
+    app.offerDraftRestore();
+    app.renderAll();
+    check(titles().includes("Fixture edited common") && $("btnPublish").textContent.includes("변경사항 있음"),"Draft restore retains edits and dirty state");
+    const editedRow = [...doc.querySelectorAll("#eventTableBody tr")].find(row=>row.cells[0].textContent==="Fixture edited common");
+    editedRow.querySelectorAll("button")[1].click();
+    check(!titles().includes("Fixture edited common"),"List deletion updates filtered results");
+    app.openEditEvent(h.fixture.events[0]);
+    $("eventFormDelete").click();
+    check(!JSON.parse(h.storage.get("mcal_admin_draft")).events.some(ev=>ev.id==="copilot"),"Modal deletion still saves a draft");
+    reset();
+    $("btnAddHighlight").click();
+    $("sFormTitle").value="Fixture added highlight";
+    $("sFormSolution").value="All CSAs";
+    $("sidebarForm").requestSubmit();
+    check($("sidebarHighlights").textContent.includes("Fixture added highlight"),"Sidebar editing still supports common solutions");
+    const draftToPublish = JSON.parse(h.storage.get("mcal_admin_draft"));
+    $("btnPublish").click();
+    check($("publishStats").textContent.includes(String(draftToPublish.events.length)),"Publish summary uses complete data, not filtered results");
+    $("publishCancel").click();
+    check($("publishModal").classList.contains("hidden") && h.puts.length===0,"Cancel publishing makes no write request");
+    $("inputPAT").value="ghp_fixture_not_a_secret";
+    $("inputOwner").value="fixture-owner";
+    $("inputRepo").value="fixture-repo";
+    $("inputPath").value="fixture-events.json";
+    pill(2).click();search("multi");
+    h.conflict=true;
+    $("btnPublish").click();$("publishConfirm").click();
+    await waitFor(()=>$("settingsStatus").textContent.includes("GitHub 저장 확인됨"));
+    check(h.puts.length===2,"Mock publishing preserves the conflict retry");
+    const request = h.puts[1];
+    const published = JSON.parse(decodeURIComponent(escape(atob(request.body.content))));
+    check(request.url==="/repos/fixture-owner/fixture-repo/contents/fixture-events.json" && request.body.branch==="fixture-branch" && request.body.sha==="fixture-latest","Publishing preserves configured repository/path, latest SHA and default branch");
+    delete draftToPublish.savedAt;
+    check(JSON.stringify(published)===JSON.stringify(draftToPublish),"Publishing serializes all events and sidebar sections, ignoring viewing filters");
+    check(!h.storage.has("mcal_admin_draft") && $("btnPublish").textContent==="🚀 게시","Verified mock publishing clears dirty state and draft");
+    check(JSON.stringify(h.fixture)===fixtureBefore,"Original loaded fixture remains unchanged");
+    results.textContent=`PASS: ${checks.length} checks\n`+checks.join("\n");
+    document.documentElement.dataset.result="pass";
+  } catch(error){
+    results.textContent=`FAIL after ${checks.length} checks: ${error.stack}`;
+    document.documentElement.dataset.result="fail";
+    throw error;
+  }
+})();
+</script>
+</html>
